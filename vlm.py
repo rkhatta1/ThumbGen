@@ -8,8 +8,8 @@ from google import genai
 from google.genai import types
 
 load_dotenv()
-PROJECT_ID = os.getenv("PROJECT_ID")
-LOCATION = "us-central1"
+PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT")
+LOCATION = os.getenv("LOCATION")
 if not PROJECT_ID or not LOCATION:
     raise ValueError("PROJECT_ID and LOCATION must be set in your .env file")
 # --- 1. CONFIGURE YOUR PROJECT ---

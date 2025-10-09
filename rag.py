@@ -1,102 +1,81 @@
 import os
-import vertexai
+import weaviate
+from google import genai
+import google.auth
 
-# LlamaIndex and ChromaDB imports
-from llama_index.core import SimpleDirectoryReader, StorageContext, VectorStoreIndex, Settings
-from llama_index.vector_stores.chroma import ChromaVectorStore
-import chromadb
+# --- 1. INITIALIZE CLIENTS ---
 
-# Import the HuggingFaceEmbedding class
-from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-from dotenv import load_dotenv
-import huggingface_hub
+# Initialize the genai Client for Vertex AI, consistent with other services
+# This will handle authentication automatically via the service account in Docker
+try:
+    gemini_client = genai.Client(vertexai=True, project=os.getenv("GOOGLE_CLOUD_PROJECT"), location=os.getenv("LOCATION"))
+    print("✅ GenAI client for embeddings initialized.")
+except Exception as e:
+    print(f"❌ Failed to initialize GenAI client: {e}")
+    gemini_client = None
 
-# Import Gemini LLM from LlamaIndex
-from llama_index.llms.google_genai import GoogleGenAI
-
-load_dotenv()
-
-# --- 1. CONFIGURE YOUR PROJECT & EMBEDDING MODEL ---
-PROJECT_ID = os.getenv("PROJECT_ID")
-LOCATION = "us-central1"
-vertexai.init(project=PROJECT_ID, location=LOCATION)
-
-hf_token = os.getenv("HF_TOKEN")
-if not hf_token:
-    raise ValueError("HF_TOKEN not found in .env file. Please add it.")
-huggingface_hub.login(token=hf_token)
-
-# Set the LOCAL embedding model
-print("Initializing local embedding model (google/embeddinggemma-300m)...")
-Settings.embed_model = HuggingFaceEmbedding(model_name="google/embeddinggemma-300m")
-
-# Set Gemini 2.0 Flash as the default LLM
-print("Setting Gemini 2.0 Flash as the default LLM...")
-# Get the Google API key from environment
-google_api_key = os.getenv("GOOGLE_API_KEY")
-if not google_api_key:
-    raise ValueError("GOOGLE_API_KEY not found in environment variables")
-
-Settings.llm = GoogleGenAI(model="gemini-2.0-flash", api_key=google_api_key)
-print("✅ Setup complete! Using local Gemma for embeddings and Gemini 2.0 Flash for queries.")
-
-
-# --- 2. RAG PIPELINE LOGIC (Now much simpler) ---
-PERSIST_DIR = "./chroma_db_gemma_simple"
-
-def create_and_store_index():
-    print("Creating a new vector index from pre-processed JSON metadata...")
-    
-    # --- CHANGE: Point the reader to our new 'metadata' directory ---
-    # It will automatically read all the .json files.
-    documents = SimpleDirectoryReader("metadata").load_data()
-    print(f"Loaded {len(documents)} metadata files.")
-
-    db = chromadb.PersistentClient(path=PERSIST_DIR)
-    chroma_collection = db.get_or_create_collection("thumbnail_styles_gemma_simple")
-    vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
-    storage_context = StorageContext.from_defaults(vector_store=vector_store)
-
-    # --- CHANGE: Indexing is now much simpler ---
-    # We no longer need the multi_modal_llm or special prompts.
-    index = VectorStoreIndex.from_documents(
-        documents,
-        storage_context=storage_context,
-        show_progress=True,
+# Initialize Weaviate Client
+try:
+    weaviate_client = weaviate.connect_to_custom(
+        http_host="weaviate",
+        http_port=8080,
+        http_secure=False,
+        grpc_host="weaviate",
+        grpc_port=50051,
+        grpc_secure=False
     )
-    print(f"Index creation complete and stored in '{PERSIST_DIR}'.")
-    return index
+    print("✅ Weaviate client initialized and connected.")
+except Exception as e:
+    print(f"❌ Failed to connect to Weaviate: {e}")
+    weaviate_client = None
 
-def query_existing_index(query_text):
-    print(f"\nQuerying index with: '{query_text}'")
-    db = chromadb.PersistentClient(path=PERSIST_DIR)
-    chroma_collection = db.get_collection("thumbnail_styles_gemma_simple")
-    vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
-    index = VectorStoreIndex.from_vector_store(vector_store=vector_store)
-    query_engine = index.as_query_engine()
-    response = query_engine.query(query_text)
+# --- 2. HELPER TO GET EMBEDDINGS (NOW USING GEMMA) ---
+def get_embedding(text: str) -> list[float]:
+    """Generates an embedding for a given text using the Gemma-based model."""
+    if not gemini_client:
+        raise Exception("GenAI client not initialized.")
+        
+    # The correct API model name for the Gemma-based text embedding model
+    model_name = "text-embedding-004"
     
-    print("\n--- Raw Response ---")
-    print(response)
-    print("--------------------")
+    # Use the simple embed_content function from the unified library
+    response = gemini_client.models.embed_content(
+        model=model_name,
+        contents=text,
+    )
     
-    print("\n--- Formatted Response ---")
-    print(response.response)
-    print("-------------------------")
-    
-    # Also print the source nodes for more context
-    print("\n--- Source Nodes ---")
-    for i, node in enumerate(response.source_nodes):
-        print(f"Source Node {i+1}:")
-        print(f"Content: {node.text[:200]}...")  # Print first 200 chars
-        print(f"Score: {node.score}")
-        print("-------------------")
+    return response.embeddings[0].values
 
-if __name__ == "__main__":
-    if not os.path.exists(PERSIST_DIR):
-        create_and_store_index()
-    else:
-        print(f":Existing index found in '{PERSIST_DIR}'. Skipping creation.")
+# --- 3. THE RAG QUERY FUNCTION ---
+def query_weaviate_for_style(query_text: str, class_name="Thumbnail"):
+    """
+    Performs a vector search in Weaviate to find the most similar thumbnail styles.
+    """
+    if not weaviate_client or not weaviate_client.is_ready():
+        print("❌ Weaviate client not ready. Returning default style.")
+        return "vibrant and colorful, high contrast, bold text"
+        
+    print(f"Querying Weaviate with: '{query_text}'")
 
-    test_query = "What is the most common color palette and mood found in these thumbnails?"
-    query_existing_index(test_query)
+    try:
+        thumbnails = weaviate_client.collections.get(class_name)
+        
+        # We specify "RETRIEVAL_QUERY" because we're using this vector to find documents
+        query_vector = get_embedding(query_text)
+
+        result = thumbnails.query.near_vector(
+            near_vector=query_vector,
+            limit=1,
+            return_properties=["video_title", "style_summary"]
+        )
+
+        if not result.objects:
+            return "vibrant and colorful, high contrast, bold text"
+
+        style_summary = result.objects[0].properties["style_summary"]
+        print(f"Weaviate retrieved style: {style_summary}")
+        return style_summary
+
+    except Exception as e:
+        print(f"Error querying Weaviate: {e}")
+        return "vibrant and colorful, high contrast, bold text"
